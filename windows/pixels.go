@@ -30,31 +30,76 @@ func over(dst, ink pixel, coverage byte) pixel {
 	return pixel{mix(dst.b, ink.b), mix(dst.g, ink.g), mix(dst.r, ink.r), mix(dst.a, ink.a)}
 }
 
-// Grow the glyph mask in two passes. Unlike repeated offset text draws this
-// also fills the space between the glyph and the edge at large font sizes.
-func outline(mask []byte, width, radius int) []byte {
-	horizontal := make([]byte, len(mask))
-	result := make([]byte, len(mask))
+// Compute thickness in device pixels without rounding either the font or the
+// radius. At 125% scaling sizes 29 and 30 give 1.45px and 1.50px.
+func (dpi scale) strokeRadius(fontSize int32) float64 {
+	return max(1.0, float64(fontSize)*0.04) * float64(dpi) / 96
+}
+
+// Box-filter the high-resolution white-on-black DIB. Even if the font driver
+// returns a binary mask, angled edges retain fractional pixel coverage.
+func downsample(src []pixel, width, height, samples int) []byte {
+	dst := make([]byte, width*height)
+	stride := width * samples
+	count := samples * samples
+	for y := 0; y < height; y++ {
+		for x := 0; x < width; x++ {
+			sum := 0
+			start := y*samples*stride + x*samples
+			for dy := 0; dy < samples; dy++ {
+				row := start + dy*stride
+				for _, p := range src[row : row+samples] {
+					sum += int(p.g)
+				}
+			}
+			dst[y*width+x] = byte((sum + count/2) / count)
+		}
+	}
+	return dst
+}
+
+// A circular dilation with a one-pixel coverage ramp. For a source edge
+// with coverage a, a sample d pixels away covers clamp(a + radius - d, 0, 1).
+// Precompute the distance terms once and only expand contour pixels.
+func outline(mask []byte, width int, radius float64) []byte {
+	type tap struct{ dx, dy, delta int }
+	var kernel []tap
+	limit := int(math.Ceil(radius))
+	for dy := -limit; dy <= limit; dy++ {
+		for dx := -limit; dx <= limit; dx++ {
+			delta := int(math.Round(255 * (radius - math.Hypot(float64(dx), float64(dy)))))
+			if delta > -255 && (dx != 0 || dy != 0) {
+				kernel = append(kernel, tap{dx, dy, delta})
+			}
+		}
+	}
+	edge := append([]byte(nil), mask...)
+	height := len(mask) / width
 	for i, a := range mask {
 		if a == 0 {
 			continue
 		}
-		x := i % width
-		for j := i - min(x, radius); j <= i+min(width-1-x, radius); j++ {
-			horizontal[j] = max(horizontal[j], a)
-		}
-	}
-	for i, a := range horizontal {
-		if a == 0 {
+		x, y := i%width, i/width
+		if a == 255 && x > 0 && x+1 < width && y > 0 && y+1 < height &&
+			mask[i-1] == 255 && mask[i+1] == 255 && mask[i-width] == 255 && mask[i+width] == 255 {
 			continue
 		}
-		for j := i - radius*width; j <= i+radius*width; j += width {
-			if j >= 0 && j < len(mask) {
-				result[j] = max(result[j], a)
+		for _, offset := range kernel {
+			col, row := x+offset.dx, y+offset.dy
+			if uint(col) >= uint(width) || uint(row) >= uint(height) {
+				continue
+			}
+			j := row*width + col
+			if coverage := int(a) + offset.delta; coverage > int(edge[j]) {
+				edge[j] = byte(min(255, coverage))
 			}
 		}
 	}
-	return result
+	return edge
+}
+
+type lyricMask struct {
+	fill, edge []byte
 }
 
 func fillRound(pixels []pixel, width int32, r rect, radius int32, ink pixel, alpha byte) {
@@ -70,23 +115,18 @@ func fillRound(pixels []pixel, width int32, r rect, radius int32, ink pixel, alp
 	}
 }
 
-func compose(pixels []pixel, width int32, bar toolbar, s settings, stroke pixel, hover bool, highlight button) {
+func compose(pixels []pixel, width int32, bar toolbar, glyphs lyricMask, opacity float64, stroke pixel, hover bool, highlight button) {
 	start := min(len(pixels), int(width*bar.px(toolbarInset)))
-	mask := make([]byte, len(pixels))
-	for i, p := range pixels {
-		mask[i] = p.g
-	}
 	// Fully transparent layered pixels are skipped by Windows hit testing.
 	// Keep the whole surface selectable even when no lyric is being shown.
-	bg := pixel{a: max(1, byte(math.Round(s.opacity*255/100)))}
-	radius := max(1, int(math.Round(float64(bar.px(s.fontSize))*0.04)))
-	edge := outline(mask[start:], int(width), radius)
-	for i, a := range edge {
-		pixels[start+i] = over(over(bg, stroke, a), white, mask[start+i])
+	bg := pixel{a: max(1, byte(math.Round(opacity*255/100)))}
+	for i := range pixels[start:] {
+		pixels[start+i] = over(over(bg, stroke, glyphs.edge[i]), white, glyphs.fill[i])
 	}
+	mask := make([]byte, start)
 	for i := range pixels[:start] {
+		mask[i] = byte((uint32(pixels[i].g)*224 + 127) / 255)
 		pixels[i] = pixel{a: 1}
-		mask[i] = byte((uint32(mask[i])*224 + 127) / 255)
 	}
 	if !hover {
 		return
@@ -110,9 +150,9 @@ func compose(pixels []pixel, width int32, bar toolbar, s settings, stroke pixel,
 			}
 			fillRound(pixels, width, box, bar.px(7), ink, alpha)
 		}
-		drawIcon(mask[:start], width, box, b, b == highlight, bar.scale)
+		drawIcon(mask, width, box, b, b == highlight, bar.scale)
 	}
-	for i, a := range mask[:start] {
+	for i, a := range mask {
 		pixels[i] = over(pixels[i], white, a)
 	}
 }

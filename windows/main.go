@@ -162,6 +162,7 @@ func press(b button) {
 
 // Owned exclusively by the window thread.
 type window struct {
+	glyphs                           glyphCache
 	shown, positioned, hover, locked bool
 	highlight                        button
 	dpi                              scale
@@ -267,7 +268,7 @@ func (w *window) render(h win.HWND) {
 		frame = dpi.frame(m.fontSize, workArea(h), frame)
 	}
 	// Keep the toolbar in the source bitmap until the last fade-out frame.
-	s := drawSurface(frame, dpi.bar(frame.width(), w.locked), m, w.hover || w.alpha > 0, w.highlight)
+	s := w.glyphs.drawSurface(frame, dpi.bar(frame.width(), w.locked), m, w.hover || w.alpha > 0, w.highlight)
 	if s == nil {
 		w.stopFade(h)
 		return

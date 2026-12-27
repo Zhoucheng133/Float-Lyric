@@ -17,7 +17,7 @@ func drawMask(dc win.HDC, text string, size int32, box rect) {
 	}
 	font := win.LOGFONT{
 		LfHeight: -size, LfWeight: win.FW_MEDIUM, LfCharSet: win.DEFAULT_CHARSET,
-		LfQuality: win.ANTIALIASED_QUALITY,
+		LfQuality: win.ANTIALIASED_QUALITY, LfOutPrecision: win.OUT_TT_ONLY_PRECIS,
 	}
 	copy(font.LfFaceName[:], syscall.StringToUTF16("Microsoft YaHei UI"))
 	hf := win.CreateFontIndirect(&font)
@@ -46,25 +46,21 @@ func drawToolbar(dc win.HDC, bar toolbar, s settings, text labels) {
 	drawMask(dc, fmt.Sprintf("%d%%", int(math.Round(s.opacity))), bar.px(13), bar.box(150, 16, 66, 32))
 }
 
-// During a fade only the toolbar strip changes. Keep its unscaled pixels and
-// the already rendered lyric DIB until the final tick or a content update.
-type surface struct {
-	dc              win.HDC
-	bitmap          win.HBITMAP
-	old             win.HGDIOBJ
-	size            win.SIZE
-	strip, original []pixel
+// Both the window surface and the temporary glyph mask use top-down 32-bit DIBs.
+type bitmap struct {
+	dc     win.HDC
+	handle win.HBITMAP
+	old    win.HGDIOBJ
+	pixels []pixel
 }
 
-func (s *surface) release() {
-	win.SelectObject(s.dc, s.old)
-	win.DeleteObject(win.HGDIOBJ(s.bitmap))
-	win.DeleteDC(s.dc)
+func (b *bitmap) release() {
+	win.SelectObject(b.dc, b.old)
+	win.DeleteObject(win.HGDIOBJ(b.handle))
+	win.DeleteDC(b.dc)
 }
 
-func drawSurface(frame rect, bar toolbar, m model, hover bool, highlight button) *surface {
-	width, height := frame.width(), frame.height()
-	dpi := bar.scale
+func newBitmap(width, height int32) *bitmap {
 	if width <= 0 || height <= 0 {
 		return nil
 	}
@@ -78,27 +74,96 @@ func drawSurface(frame rect, bar toolbar, m model, hover bool, highlight button)
 	header.BiPlanes, header.BiBitCount = 1, 32
 	header.BiCompression = win.BI_RGB
 	var bits unsafe.Pointer
-	bitmap := win.CreateDIBSection(dc, &header, win.DIB_RGB_COLORS, &bits, 0, 0)
-	if bitmap == 0 {
+	handle := win.CreateDIBSection(dc, &header, win.DIB_RGB_COLORS, &bits, 0, 0)
+	if handle == 0 {
 		win.DeleteDC(dc)
 		return nil
 	}
-	old := win.SelectObject(dc, win.HGDIOBJ(bitmap))
+	old := win.SelectObject(dc, win.HGDIOBJ(handle))
 
 	pixels := unsafe.Slice((*pixel)(bits), int(width)*int(height))
 	clear(pixels)
 	win.SetBkMode(dc, win.TRANSPARENT)
 	win.SetTextColor(dc, win.RGB(255, 255, 255))
-	drawMask(dc, m.lyric, dpi.px(m.fontSize), rect{dpi.px(24), dpi.px(toolbarInset), width - dpi.px(24), height})
-	if hover && !bar.locked {
-		drawToolbar(dc, bar, m.settings, m.labels)
-	}
-	win.GdiFlush()
-	compose(pixels, width, bar, m.settings, m.stroke, hover, highlight)
+	return &bitmap{dc: dc, handle: handle, old: old, pixels: pixels}
+}
 
+type glyphKey struct {
+	text                    string
+	width, height, fontSize int32
+	dpi                     scale
+}
+
+// Reuse both masks when hovering, fading or changing opacity/color. Only a
+// change to the text or its layout requires rasterizing and outlining again.
+type glyphCache struct {
+	key  glyphKey
+	mask lyricMask
+}
+
+func (cache *glyphCache) get(key glyphKey) (lyricMask, bool) {
+	if cache.key == key {
+		return cache.mask, true
+	}
+	area := int(key.width) * int(key.height)
+	if key.text == "" || area == 0 {
+		empty := make([]byte, area)
+		cache.key, cache.mask = key, lyricMask{fill: empty, edge: empty}
+		return cache.mask, true
+	}
+	// Bound the supersampling buffer to 32 MiB for large high-DPI windows.
+	// Keep a native-resolution fallback if a temporary allocation fails.
+	for _, factor := range []int32{4, 2, 1} {
+		if factor > 1 && area*int(factor*factor) > 8*1024*1024 {
+			continue
+		}
+		w, h := key.width*factor, key.height*factor
+		tmp := newBitmap(w, h)
+		if tmp == nil {
+			continue
+		}
+		padding := key.dpi.px(24 * factor)
+		drawMask(tmp.dc, key.text, key.dpi.px(key.fontSize*factor), rect{padding, 0, w - padding, h})
+		win.GdiFlush()
+		fill := downsample(tmp.pixels, int(key.width), int(key.height), int(factor))
+		tmp.release()
+		cache.mask = lyricMask{fill, outline(fill, int(key.width), key.dpi.strokeRadius(key.fontSize))}
+		cache.key = key
+		return cache.mask, true
+	}
+	return lyricMask{}, false
+}
+
+// During a fade only the toolbar strip changes. Keep its unscaled pixels and
+// the already rendered lyric DIB until the final tick or a content update.
+type surface struct {
+	*bitmap
+	size            win.SIZE
+	strip, original []pixel
+}
+
+func (cache *glyphCache) drawSurface(frame rect, bar toolbar, m model, hover bool, highlight button) *surface {
+	width, height := frame.width(), frame.height()
+	if width <= 0 || height <= 0 {
+		return nil
+	}
+	inset := min(height, bar.px(toolbarInset))
+	glyphs, ok := cache.get(glyphKey{m.lyric, width, height - inset, m.fontSize, bar.scale})
+	if !ok {
+		return nil
+	}
+	out := newBitmap(width, height)
+	if out == nil {
+		return nil
+	}
+	if hover && !bar.locked {
+		drawToolbar(out.dc, bar, m.settings, m.labels)
+		win.GdiFlush()
+	}
+	compose(out.pixels, width, bar, glyphs, m.settings.opacity, m.stroke, hover, highlight)
 	return &surface{
-		dc: dc, bitmap: bitmap, old: old, size: win.SIZE{CX: width, CY: height},
-		strip: pixels[:min(len(pixels), int(width*dpi.px(toolbarInset)))],
+		bitmap: out, size: win.SIZE{CX: width, CY: height},
+		strip: out.pixels[:int(width*inset)],
 	}
 }
 

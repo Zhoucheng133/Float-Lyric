@@ -1,6 +1,7 @@
 package main
 
 import (
+	"math"
 	"testing"
 	"time"
 )
@@ -153,9 +154,11 @@ func TestLayeredSurface(t *testing.T) {
 		for _, hover := range []bool{false, true} {
 			pixels := make([]pixel, w*h)
 			center := 88*w + w/2
-			pixels[center] = white
-			pixels[center+1] = pixel{g: 128}
-			compose(pixels, w, scale(96).bar(w, false), settings{30, op}, rgb(0, 0, 0), hover, closeButton)
+			fill := make([]byte, w*(h-toolbarInset))
+			fill[center-w*toolbarInset] = 255
+			fill[center-w*toolbarInset+1] = 128
+			glyphs := lyricMask{fill, outline(fill, w, scale(96).strokeRadius(30))}
+			compose(pixels, w, scale(96).bar(w, false), glyphs, op, rgb(0, 0, 0), hover, closeButton)
 			if pixels[toolbarInset*w].a != map[float64]byte{0: 1, 50: 128, 100: 255}[op] {
 				t.Fatalf("opacity %v: %v", op, pixels[toolbarInset*w])
 			}
@@ -176,7 +179,8 @@ func TestToolbarPixels(t *testing.T) {
 	for _, locked := range []bool{false, true} {
 		bar := scale(96).bar(w, locked)
 		pixels := make([]pixel, w*h)
-		compose(pixels, w, bar, settings{30, 0}, white, true, none)
+		empty := make([]byte, w*(h-toolbarInset))
+		compose(pixels, w, bar, lyricMask{empty, empty}, 0, white, true, none)
 		if locked {
 			for i, p := range pixels {
 				x, y := i%w, i/w
@@ -210,8 +214,60 @@ func TestOutlineDoesNotWrapRows(t *testing.T) {
 	mask[4] = 255
 	out := outline(mask, 5, 2)
 	for i, a := range out {
-		if (i%5 >= 2) != (a == 255) {
+		if i%5 < 2 && a != 0 {
 			t.Fatal(out)
+		}
+	}
+	if out[2] != 255 || out[14] != 255 || out[12] == 0 || out[12] >= out[13] || out[13] == 255 {
+		t.Fatalf("expected rounded antialiased corner, got %v", out)
+	}
+}
+
+func TestFractionalStroke(t *testing.T) {
+	// Measure the extra ink across a straight edge, independent of the font
+	// installed on the machine running the test.
+	const width = 40
+	mask := make([]byte, width)
+	mask[0] = 255
+	for _, dpi := range []scale{96, 120, 144, 168, 192, 240, 288} {
+		previous := 0.0
+		for size := int32(12); size <= 120; size++ {
+			edge := outline(mask, width, dpi.strokeRadius(size))
+			thickness := 0.0
+			for _, value := range edge[1:] {
+				thickness += float64(value) / 255
+			}
+			want := float64(max(size, 25)) * float64(dpi) / 2400
+			if math.Abs(thickness-want) > 0.5/255+1e-9 {
+				t.Fatalf("dpi=%d size=%d thickness=%f want=%f", dpi, size, thickness, want)
+			}
+			if size > 12 && (thickness < previous || thickness-previous > float64(dpi)/2400+1.0/255) {
+				t.Fatalf("stroke jumped at dpi=%d size=%d: %f -> %f", dpi, size, previous, thickness)
+			}
+			if dpi == 120 && (size == 29 || size == 30) {
+				t.Logf("125%%, size %d: %.3fpx of stroke coverage", size, thickness)
+			}
+			previous = thickness
+		}
+	}
+}
+
+func TestDownsampleDiagonal(t *testing.T) {
+	// Deliberately use a binary source to simulate system font smoothing off.
+	const width, height, samples = 3, 2, 4
+	src := make([]pixel, width*height*samples*samples)
+	for y := 0; y < height*samples; y++ {
+		for x := 0; x < width*samples; x++ {
+			if x > y {
+				src[y*width*samples+x] = white
+			}
+		}
+	}
+	got := downsample(src, width, height, samples)
+	want := []byte{96, 255, 255, 0, 96, 255}
+	for i, v := range got {
+		if v != want[i] {
+			t.Fatalf("got %v want %v", got, want)
 		}
 	}
 }
