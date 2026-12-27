@@ -162,6 +162,8 @@ func press(b button) {
 
 // Owned exclusively by the window thread.
 type window struct {
+	lastSize                         win.SIZE
+	lastPixels                       []pixel
 	glyphs                           glyphCache
 	shown, positioned, hover, locked bool
 	highlight                        button
@@ -238,6 +240,7 @@ func (w *window) render(h win.HWND) {
 		w.fading = nil
 	}
 	if !m.visible {
+		w.lastPixels = nil
 		w.stopFade(h)
 		w.alpha = 0
 		if w.shown {
@@ -266,6 +269,8 @@ func (w *window) render(h win.HWND) {
 	}
 	if m.restore != nil || !w.shown || w.fontSize != m.fontSize || w.dpi != dpi {
 		frame = dpi.frame(m.fontSize, workArea(h), frame)
+		// A placement change must be submitted even if all pixels match.
+		w.lastPixels = nil
 	}
 	// Keep the toolbar in the source bitmap until the last fade-out frame.
 	s := w.glyphs.drawSurface(frame, dpi.bar(frame.width(), w.locked), m, w.hover || w.alpha > 0, w.highlight)
@@ -278,7 +283,7 @@ func (w *window) render(h win.HWND) {
 		s.original = append([]pixel(nil), s.strip...)
 		w.tickFade(h, &frame)
 	} else {
-		ok := s.present(h, &frame)
+		ok := w.present(h, s, &frame)
 		s.release()
 		if !ok {
 			return
@@ -327,7 +332,7 @@ func (w *window) tickFade(h win.HWND, frame *rect) {
 	}
 	w.alpha = fadeAlpha(w.fadeFrom, w.fadeTarget, time.Since(w.fadeStart))
 	fadeStrip(w.fading.strip, w.fading.original, w.alpha)
-	w.fading.present(h, frame)
+	w.present(h, w.fading, frame)
 	if w.alpha == w.fadeTarget {
 		w.stopFade(h)
 	}

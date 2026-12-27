@@ -10,6 +10,21 @@ import (
 )
 
 var updateLayeredWindow = syscall.MustLoadDLL("user32.dll").MustFindProc("UpdateLayeredWindow")
+var updateLayeredWindowIndirect = syscall.MustLoadDLL("user32.dll").MustFindProc("UpdateLayeredWindowIndirect")
+
+// Win32 UPDATELAYEREDWINDOWINFO.
+type layeredInfo struct {
+	cbSize uint32
+	destDC win.HDC
+	dest   *win.POINT
+	size   *win.SIZE
+	srcDC  win.HDC
+	src    *win.POINT
+	key    uint32
+	blend  *[4]byte
+	flags  uint32
+	dirty  *win.RECT
+}
 
 func drawMask(dc win.HDC, text string, size int32, box rect) {
 	if text == "" || box.width() <= 0 || box.height() <= 0 {
@@ -168,7 +183,7 @@ func (cache *glyphCache) drawSurface(frame rect, bar toolbar, m model, hover boo
 }
 
 // A nil destination keeps the live window position while the user drags.
-func (s *surface) present(h win.HWND, frame *rect) bool {
+func (w *window) present(h win.HWND, s *surface, frame *rect) bool {
 	src := win.POINT{}
 	var dst *win.POINT
 	if frame != nil {
@@ -176,8 +191,33 @@ func (s *surface) present(h win.HWND, frame *rect) bool {
 	}
 	blend := [4]byte{0, 0, 255, 1} // AC_SRC_OVER, flags, constant alpha, AC_SRC_ALPHA
 	const ulwAlpha = 2
+	if w.lastSize == s.size && w.lastPixels != nil {
+		// Timer ticks only touch the strip. A new surface may also change
+		// the lyrics, so compare against the last successful submission.
+		current := s.pixels
+		if frame == nil {
+			current = s.strip
+		}
+		r := changedBounds(w.lastPixels, current, s.size.CX)
+		if r.width() <= 0 {
+			return true
+		}
+		dirty := win.RECT{Left: r.left, Top: r.top, Right: r.right, Bottom: r.bottom}
+		info := layeredInfo{dest: dst, size: &s.size, srcDC: s.dc, src: &src, blend: &blend, flags: ulwAlpha, dirty: &dirty}
+		info.cbSize = uint32(unsafe.Sizeof(info))
+		ok, _, _ := updateLayeredWindowIndirect.Call(uintptr(h), uintptr(unsafe.Pointer(&info)))
+		if ok != 0 {
+			copy(w.lastPixels, current)
+			return true
+		}
+	}
+	// Full update for first display, resizing, or a failed partial update.
 	ok, _, _ := updateLayeredWindow.Call(uintptr(h), 0, uintptr(unsafe.Pointer(dst)),
 		uintptr(unsafe.Pointer(&s.size)), uintptr(s.dc), uintptr(unsafe.Pointer(&src)), 0,
 		uintptr(unsafe.Pointer(&blend)), ulwAlpha)
+	if ok != 0 {
+		w.lastSize = s.size
+		w.lastPixels = append(w.lastPixels[:0], s.pixels...)
+	}
 	return ok != 0
 }

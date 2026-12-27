@@ -174,6 +174,46 @@ func TestLayeredSurface(t *testing.T) {
 	}
 }
 
+func TestRoundedCoverage(t *testing.T) {
+	for _, dpi := range []scale{96, 120, 144, 192} {
+		n := dpi.px(32)
+		p := make([]pixel, n*n)
+		fillRound(p, n, rect{0, 0, n, n}, dpi.px(10), white, 173)
+		partial := false
+		for i, v := range p {
+			if v != p[len(p)-1-i] || v != p[(int32(i)%n)*n+int32(i)/n] || v.r != v.a {
+				t.Fatalf("asymmetric or invalid corner at %d dpi, pixel %d", dpi, i)
+			}
+			partial = partial || v.a > 0 && v.a < 173
+		}
+		if !partial || p[0].a != 0 || p[n/2].a != 173 {
+			t.Fatalf("missing rounded coverage at %d dpi", dpi)
+		}
+	}
+}
+
+func TestFadeDirtyBounds(t *testing.T) {
+	const w, h = 648, 120
+	bar := scale(96).bar(w, false)
+	p := make([]pixel, w*h)
+	mask := make([]byte, w*(h-toolbarInset))
+	compose(p, w, bar, lyricMask{mask, mask}, 50, white, true, none)
+	strip := p[:w*toolbarInset]
+	original := append([]pixel(nil), strip...)
+	prev := append([]pixel(nil), p...)
+	for _, a := range []byte{128, 0, 64, 255} {
+		fadeStrip(strip, original, a)
+		r := changedBounds(prev, p, w)
+		if r.width() <= 0 || r.bottom > toolbarInset || r != changedBounds(prev, strip, w) {
+			t.Fatalf("unexpected fade bounds %+v", r)
+		}
+		copy(prev, p)
+	}
+	if changedBounds(prev, p, w).width() > 0 {
+		t.Fatal("unchanged frame marked dirty")
+	}
+}
+
 func TestToolbarPixels(t *testing.T) {
 	const w, h = 648, 120
 	for _, locked := range []bool{false, true} {

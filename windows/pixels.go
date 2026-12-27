@@ -102,15 +102,33 @@ type lyricMask struct {
 	fill, edge []byte
 }
 
+func changedBounds(previous, current []pixel, width int32) rect {
+	r := rect{left: width, top: int32(len(current)) / width}
+	for i, p := range current {
+		if p != previous[i] {
+			x, y := int32(i)%width, int32(i)/width
+			r.left, r.top = min(r.left, x), min(r.top, y)
+			r.right, r.bottom = max(r.right, x+1), max(r.bottom, y+1)
+		}
+	}
+	return r
+}
+
 func fillRound(pixels []pixel, width int32, r rect, radius int32, ink pixel, alpha byte) {
 	height := int32(len(pixels)) / width
+	radius = max(0, min(radius, r.width()/2, r.height()/2))
 	for y := max(0, r.top); y < min(height, r.bottom); y++ {
-		dy := max(0, r.top+radius-y-1, y-(r.bottom-radius))
+		dy := radius - min(y-r.top, r.bottom-1-y)
 		for x := max(0, r.left); x < min(width, r.right); x++ {
-			dx := max(0, r.left+radius-x-1, x-(r.right-radius))
-			if dx*dx+dy*dy <= radius*radius {
-				pixels[y*width+x] = over(pixels[y*width+x], ink, alpha)
+			dx := radius - min(x-r.left, r.right-1-x)
+			a := alpha
+			if dx > 0 && dy > 0 {
+				// Sample at pixel centers with a one-pixel coverage ramp.
+				d := math.Hypot(float64(dx)-0.5, float64(dy)-0.5)
+				coverage := min(1, max(0, float64(radius)+0.5-d))
+				a = byte(math.Round(float64(alpha) * coverage))
 			}
+			pixels[y*width+x] = over(pixels[y*width+x], ink, a)
 		}
 	}
 }
