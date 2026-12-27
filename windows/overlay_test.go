@@ -1,0 +1,217 @@
+package main
+
+import (
+	"testing"
+	"time"
+)
+
+func TestRestorePlacement(t *testing.T) {
+	work := rect{-1920, -300, 0, 780}
+	for _, dpi := range []scale{96, 120, 144, 192} {
+		saved := placement{true, -953, -120}
+		frame := dpi.frame(30, work, saved.anchor())
+		if got := frame.placement(saved.locked); got != saved {
+			t.Fatalf("dpi %d: got %+v, want %+v", dpi, got, saved)
+		}
+		edge := placement{false, -10, 750}
+		clamped := dpi.frame(30, work, edge.anchor())
+		if clamped.right != work.right || clamped.bottom != work.bottom {
+			t.Fatal(clamped)
+		}
+	}
+}
+
+func TestFade(t *testing.T) {
+	original := []pixel{{a: 1}, {b: 27, g: 23, r: 22, a: 174}, white}
+	dst := make([]pixel, len(original))
+	for _, test := range []struct {
+		ms    time.Duration
+		alpha byte
+	}{{0, 0}, {90, 191}, {180, 255}, {500, 255}} {
+		alpha := fadeAlpha(0, 255, test.ms*time.Millisecond)
+		if alpha != test.alpha {
+			t.Fatal(test, alpha)
+		}
+		fadeStrip(dst, original, alpha)
+		for i, p := range dst {
+			if p.a == 0 || max(p.b, p.g, p.r) > p.a {
+				t.Fatal("invalid alpha", p)
+			}
+			if alpha == 0 && p != (pixel{a: 1}) {
+				t.Fatal("not hidden", p)
+			}
+			if alpha == 255 && p != original[i] {
+				t.Fatal("not fully visible", p)
+			}
+		}
+	}
+}
+
+func TestFadeOutAndReentry(t *testing.T) {
+	if fadeAlpha(255, 0, 90*time.Millisecond) != 64 || fadeAlpha(255, 0, 180*time.Millisecond) != 0 {
+		t.Fatal("fade-out must reach zero over 180ms")
+	}
+	partial := fadeAlpha(0, 255, 60*time.Millisecond)
+	if fadeAlpha(partial, 0, 0) != partial {
+		t.Fatal("exit reset the current alpha")
+	}
+	dimmed := fadeAlpha(partial, 0, 50*time.Millisecond)
+	if dimmed == 0 || dimmed >= partial || fadeAlpha(dimmed, 255, 0) != dimmed {
+		t.Fatal("re-entry must continue at the last displayed alpha")
+	}
+	if fadeAlpha(dimmed, 255, 180*time.Millisecond) != 255 {
+		t.Fatal("re-entry failed")
+	}
+}
+
+func TestFrame(t *testing.T) {
+	work := rect{-1920, 0, 0, 1080}
+	dpi := scale(96)
+	frame := dpi.frame(30, work, rect{})
+	if frame != (rect{-1284, 920, -636, 1040}) {
+		t.Fatal(frame)
+	}
+	// A drag to a secondary monitor must survive subsequent resizes.
+	dragged := rect{-1500, 350, -852, 470}
+	next := dpi.frame(31, work, dragged)
+	if next != (rect{-1510, 350, -842, 472}) {
+		t.Fatal(next)
+	}
+	if got := dragged.centered(work); got != (rect{-1284, 350, -636, 470}) {
+		t.Fatal(got)
+	}
+	if got := dpi.frame(120, work, rect{-400, -80, 248, 40}); got != (rect{-1920, 0, 0, 300}) {
+		t.Fatal(got)
+	}
+	large := scale(144).frame(30, work, rect{})
+	if large.width() != 972 || large.height() != 180 {
+		t.Fatal(large)
+	}
+}
+
+func TestControls(t *testing.T) {
+	for _, dpi := range []scale{96, 120, 144, 192} {
+		frame := dpi.frame(12, rect{0, 0, 1920, 1080}, rect{})
+		bar := dpi.bar(frame.width(), false)
+		locked := dpi.bar(frame.width(), true)
+		for _, b := range buttons {
+			x, y := bar.x+dpi.px(int32(b)+14), bar.y+dpi.px(32)
+			if got := bar.hit(x, y); got != b {
+				t.Fatalf("dpi=%d want %d got %d", dpi, b, got)
+			}
+			if bar.hit(x, bar.y+dpi.px(8)) != none {
+				t.Fatal("localized label must not act as a button")
+			}
+			if locked.hit(x, y) != none {
+				t.Fatal("locked toolbar still responds to", b)
+			}
+		}
+		if locked.hit(frame.width()/2, dpi.px(28)) != unlockButton {
+			t.Fatal("missing unlock button")
+		}
+		if bar.hit(frame.width()/2, dpi.px(66)) != none {
+			t.Fatal("lyric area must allow dragging")
+		}
+	}
+	s := settings{30, 50}
+	s.adjust(larger)
+	s.adjust(dimmer)
+	if s != (settings{31, 45}) {
+		t.Fatal(s)
+	}
+	for range 150 {
+		s.adjust(larger)
+		s.adjust(darker)
+	}
+	if s != (settings{120, 100}) {
+		t.Fatal(s)
+	}
+	for range 150 {
+		s.adjust(smaller)
+		s.adjust(dimmer)
+	}
+	if s != (settings{12, 0}) {
+		t.Fatal(s)
+	}
+}
+
+func TestCoverage(t *testing.T) {
+	if got := over(pixel{}, white, 128); got != (pixel{128, 128, 128, 128}) {
+		t.Fatal(got)
+	}
+	if got := over(pixel{a: 128}, rgb(0, 0, 0), 255); got != (pixel{a: 255}) {
+		t.Fatal(got)
+	}
+	if got := over(pixel{a: 128}, rgb(24, 144, 255), 128); got != (pixel{128, 72, 12, 192}) {
+		t.Fatal(got)
+	}
+}
+
+func TestLayeredSurface(t *testing.T) {
+	const w, h = 648, 120
+	for _, op := range []float64{0, 50, 100} {
+		for _, hover := range []bool{false, true} {
+			pixels := make([]pixel, w*h)
+			center := 88*w + w/2
+			pixels[center] = white
+			pixels[center+1] = pixel{g: 128}
+			compose(pixels, w, scale(96).bar(w, false), settings{30, op}, rgb(0, 0, 0), hover, closeButton)
+			if pixels[toolbarInset*w].a != map[float64]byte{0: 1, 50: 128, 100: 255}[op] {
+				t.Fatalf("opacity %v: %v", op, pixels[toolbarInset*w])
+			}
+			if pixels[center-1] != (pixel{a: 255}) || pixels[center] != white || pixels[center+1] != (pixel{128, 128, 128, 255}) {
+				t.Fatal("incorrect stroke or fill")
+			}
+			for i, p := range pixels {
+				if p.a == 0 || max(p.b, p.g, p.r) > p.a {
+					t.Fatalf("invalid layer pixel %d: %v", i, p)
+				}
+			}
+		}
+	}
+}
+
+func TestToolbarPixels(t *testing.T) {
+	const w, h = 648, 120
+	for _, locked := range []bool{false, true} {
+		bar := scale(96).bar(w, locked)
+		pixels := make([]pixel, w*h)
+		compose(pixels, w, bar, settings{30, 0}, white, true, none)
+		if locked {
+			for i, p := range pixels {
+				x, y := i%w, i/w
+				if (x < w/2-16 || x >= w/2+16 || y < 12 || y >= 44) && p.a != 1 {
+					t.Fatalf("unexpected pixel outside unlock button at %d,%d", x, y)
+				}
+			}
+		} else if a := pixels[12*w+bar.x+10].a; a < 172 || a > 175 {
+			t.Fatalf("toolbar alpha %d", a)
+		}
+		for _, b := range bar.controls() {
+			box := bar.buttonRect(b)
+			first, last := box.bottom, box.top
+			for y := box.top; y < box.bottom; y++ {
+				for x := box.left; x < box.right; x++ {
+					if pixels[y*w+x].a > 210 {
+						first = min(first, y)
+						last = max(last, y)
+					}
+				}
+			}
+			if first > last || first+last+1 != box.top+box.bottom {
+				t.Fatalf("missing or misaligned icon %d: %d..%d", b, first, last)
+			}
+		}
+	}
+}
+
+func TestOutlineDoesNotWrapRows(t *testing.T) {
+	mask := make([]byte, 15)
+	mask[4] = 255
+	out := outline(mask, 5, 2)
+	for i, a := range out {
+		if (i%5 >= 2) != (a == 255) {
+			t.Fatal(out)
+		}
+	}
+}

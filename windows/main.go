@@ -1,535 +1,428 @@
+//go:build windows
+
 package main
 
 import "C"
 import (
-	"image/color"
+	"math"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/lxn/win"
 )
 
+type model struct {
+	settings
+	labels
+	lyric   string
+	stroke  pixel
+	visible bool
+	restore *placement
+}
+
+// FFI callers publish state only. All window and GDI operations run on the
+// message thread, which takes one consistent snapshot per frame.
 var (
-	user32                       = syscall.MustLoadDLL("user32.dll")
-	gdi32                        = syscall.MustLoadDLL("gdi32.dll")
-	kernel32                     = syscall.MustLoadDLL("kernel32.dll")
-	procSetLayerWindowAttributes = user32.MustFindProc("SetLayeredWindowAttributes")
-	procFillRect                 = user32.MustFindProc("FillRect")
-	procDrawTextW                = user32.MustFindProc("DrawTextW")
-	procCreateSolidBrush         = gdi32.MustFindProc("CreateSolidBrush")
-	procCreateFontW              = gdi32.MustFindProc("CreateFontW")
-	procUpdateLayeredWindow      = user32.MustFindProc("UpdateLayeredWindow")
-	procGetCurrentObject         = gdi32.MustFindProc("GetCurrentObject")
-	procGetObjectW               = gdi32.MustFindProc("GetObjectW")
+	mu                              sync.Mutex
+	hwnd                            win.HWND
+	state                           model
+	closeCallback, settingsCallback uintptr
+	windowStateCallback             uintptr
+	onceInit                        sync.Once
 )
 
-const (
-	IDC_ARROW   = 32512
-	IDC_HAND    = 32649
-	OBJ_BITMAP  = 7
-	ULW_ALPHA   = 2
-	AC_SRC_OVER = 0x00
-)
+const refresh = win.WM_APP + 1
 
-var (
-	hCursorArrow win.HCURSOR
-	hCursorHand  win.HCURSOR
-)
-
-var (
-	mu          sync.Mutex
-	hwnd        win.HWND
-	lyric       string
-	opacity     float64 = 100.0
-	fontsize    int32   = 16
-	strokeColor         = color.RGBA{R: 24, G: 144, B: 255, A: 255}
-	isShown     bool
-	mouseHover  bool
-)
-
-type CloseCallback func()
-
-var closeCallbackFn CloseCallback
-var onceInit sync.Once
-
-//export ShowFloatLyric
-func ShowFloatLyric(lyr *C.char, op float64, fs int32, r int32, g int32, b int32) {
-	lyricStr := C.GoString(lyr)
+func update(change func(*model)) {
 	mu.Lock()
-	lyric = lyricStr
-	opacity = op
-	if fs > 0 {
-		fontsize = fs
-	}
-	strokeColor = color.RGBA{R: uint8(r), G: uint8(g), B: uint8(b), A: 255}
-	isShown = true
-	mu.Unlock()
-
-	onceInit.Do(func() {
-		go startWindowLoop()
-	})
-
-	mu.Lock()
+	change(&state)
 	h := hwnd
 	mu.Unlock()
-
 	if h != 0 {
-		win.ShowWindow(h, win.SW_SHOW)
-		redraw()
+		win.PostMessage(h, refresh, 0, 0)
 	}
+}
+
+func singleLine(lyr *C.char) string {
+	return strings.NewReplacer("\r", " ", "\n", " ").Replace(C.GoString(lyr))
+}
+
+//export SetFloatLyricLabels
+func SetFloatLyricLabels(font, opacity *C.char) {
+	// Copy both UTF-8 buffers before the host frees its FFI arena.
+	text := labels{singleLine(font), singleLine(opacity)}
+	update(func(m *model) { m.labels = text })
+}
+
+//export ShowFloatLyric
+func ShowFloatLyric(lyr *C.char, op float64, fs, r, g, b int32) {
+	text := singleLine(lyr)
+	update(func(m *model) {
+		m.visible = true
+		m.lyric = text
+		m.setSize(fs)
+		m.setOpacity(op)
+		m.stroke = rgb(r, g, b)
+	})
+	onceInit.Do(func() { go startWindowLoop() })
 }
 
 //export HideFloatLyric
 func HideFloatLyric() {
-	mu.Lock()
-	isShown = false
-	h := hwnd
-	mu.Unlock()
-	if h != 0 {
-		win.ShowWindow(h, win.SW_HIDE)
-	}
+	update(func(m *model) { m.visible = false })
 }
 
 //export UpdateLyric
 func UpdateLyric(lyr *C.char) {
-	lyricStr := C.GoString(lyr)
-	mu.Lock()
-	lyric = lyricStr
-	mu.Unlock()
-	redraw()
+	text := singleLine(lyr)
+	update(func(m *model) { m.lyric = text })
 }
 
 //export UpdateOpacity
 func UpdateOpacity(op float64) {
-	mu.Lock()
-	opacity = op
-	mu.Unlock()
-	redraw()
+	update(func(m *model) { m.setOpacity(op) })
 }
 
 //export UpdateFontSize
 func UpdateFontSize(fs int32) {
-	mu.Lock()
-	if fs > 0 {
-		fontsize = fs
-	}
-	mu.Unlock()
-	redraw()
+	update(func(m *model) { m.setSize(fs) })
 }
 
 //export UpdateStrokeColor
-func UpdateStrokeColor(r int32, g int32, b int32) {
-	mu.Lock()
-	strokeColor = color.RGBA{R: uint8(r), G: uint8(g), B: uint8(b), A: 255}
-	mu.Unlock()
-	redraw()
+func UpdateStrokeColor(r, g, b int32) {
+	update(func(m *model) { m.stroke = rgb(r, g, b) })
 }
 
 //export RegisterCloseCallback
 func RegisterCloseCallback(cb uintptr) {
-	closeCallbackFn = CloseCallback(func() {
-		syscall.Syscall(cb, 0, 0, 0, 0)
-	})
+	mu.Lock()
+	closeCallback = cb
+	mu.Unlock()
 }
+
+//export RegisterSettingsCallback
+func RegisterSettingsCallback(cb uintptr) {
+	mu.Lock()
+	settingsCallback = cb
+	mu.Unlock()
+}
+
+//export RegisterWindowStateCallback
+func RegisterWindowStateCallback(cb uintptr) {
+	mu.Lock()
+	windowStateCallback = cb
+	mu.Unlock()
+}
+
+//export RestoreFloatLyricWindow
+func RestoreFloatLyricWindow(locked, centerX, top int32) {
+	// Consumed by the window thread on the next show.
+	mu.Lock()
+	state.restore = &placement{locked != 0, centerX, top}
+	mu.Unlock()
+}
+
+func (w *window) saveWindowState(h win.HWND) {
+	mu.Lock()
+	cb := windowStateCallback
+	mu.Unlock()
+	if cb == 0 || !w.shown {
+		return
+	}
+	p := windowRect(h).placement(w.locked)
+	var locked uintptr
+	if p.locked {
+		locked = 1
+	}
+	syscall.SyscallN(cb, locked, uintptr(p.centerX), uintptr(p.top))
+}
+
+func press(b button) {
+	mu.Lock()
+	closeFn, settingsFn := closeCallback, settingsCallback
+	if b == closeButton {
+		state.visible = false
+	} else {
+		state.adjust(b)
+	}
+	s := state.settings
+	mu.Unlock()
+	if b == closeButton {
+		if closeFn != 0 {
+			syscall.SyscallN(closeFn)
+		}
+	} else if settingsFn != 0 {
+		syscall.SyscallN(settingsFn, uintptr(s.fontSize), uintptr(math.Round(s.opacity)))
+	}
+}
+
+// Owned exclusively by the window thread.
+type window struct {
+	shown, positioned, hover, locked bool
+	highlight                        button
+	dpi                              scale
+	fontSize                         int32
+	hand                             win.HCURSOR
+	fadeStart                        time.Time
+	alpha, fadeFrom, fadeTarget      byte
+	fading                           *surface
+}
+
+var overlay window
 
 func startWindowLoop() {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	className := syscall.StringToUTF16Ptr("FloatLyricWindow")
 	var wc win.WNDCLASSEX
 	wc.CbSize = uint32(unsafe.Sizeof(wc))
-	wc.Style = win.CS_HREDRAW | win.CS_VREDRAW
 	wc.LpfnWndProc = syscall.NewCallback(wndProc)
 	wc.HInstance = win.GetModuleHandle(nil)
-	hCursorArrow = win.LoadCursor(0, syscall.StringToUTF16Ptr("#32512"))
-	hCursorHand = win.LoadCursor(0, syscall.StringToUTF16Ptr("#32649"))
-	wc.HCursor = hCursorArrow
-	wc.HbrBackground = win.HBRUSH(win.GetStockObject(win.BLACK_BRUSH))
-	wc.LpszClassName = className
-
-	win.RegisterClassEx(&wc)
-
-	screenWidth := win.GetSystemMetrics(win.SM_CXSCREEN)
-	screenHeight := win.GetSystemMetrics(win.SM_CYSCREEN)
-
-	width := int32(800)
-	height := int32(100)
-	x := (screenWidth - width) / 2
-	y := screenHeight - height - 120
-
-	h := win.CreateWindowEx(
-		win.WS_EX_LAYERED|win.WS_EX_TOPMOST|win.WS_EX_TOOLWINDOW,
-		className,
-		syscall.StringToUTF16Ptr("Float Lyric"),
-		win.WS_POPUP,
-		x, y, width, height,
-		0, 0, wc.HInstance, nil,
-	)
-
-	mu.Lock()
-	hwnd = h
-	shown := isShown
-	mu.Unlock()
-
-	if shown {
-		win.ShowWindow(h, win.SW_SHOW)
-		redraw()
+	wc.HCursor = win.LoadCursor(0, win.MAKEINTRESOURCE(win.IDC_ARROW))
+	overlay.hand = win.LoadCursor(0, win.MAKEINTRESOURCE(win.IDC_HAND))
+	wc.LpszClassName = syscall.StringToUTF16Ptr("FloatLyricWindow")
+	if win.RegisterClassEx(&wc) == 0 {
+		return
 	}
 
+	h := win.CreateWindowEx(
+		win.WS_EX_LAYERED|win.WS_EX_TOPMOST|win.WS_EX_TOOLWINDOW|win.WS_EX_NOACTIVATE,
+		wc.LpszClassName, syscall.StringToUTF16Ptr("Float Lyric"), win.WS_POPUP,
+		0, 0, 1, 1, 0, 0, wc.HInstance, nil,
+	)
+	if h == 0 {
+		return
+	}
+	mu.Lock()
+	hwnd = h
+	mu.Unlock()
+	overlay.render(h)
+
 	var msg win.MSG
-	for {
-		ret := win.GetMessage(&msg, 0, 0, 0)
-		if ret <= 0 {
-			break
-		}
+	for win.GetMessage(&msg, 0, 0, 0) > 0 {
 		win.TranslateMessage(&msg)
 		win.DispatchMessage(&msg)
 	}
 }
 
-func redraw() {
-	mu.Lock()
-	h := hwnd
-	mu.Unlock()
-
-	if h == 0 {
-		return
-	}
-	win.InvalidateRect(h, nil, true)
+func windowRect(h win.HWND) rect {
+	var r win.RECT
+	win.GetWindowRect(h, &r)
+	return rect{r.Left, r.Top, r.Right, r.Bottom}
 }
 
-func wndProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintptr {
+func workArea(h win.HWND) rect {
+	var info win.MONITORINFO
+	info.CbSize = uint32(unsafe.Sizeof(info))
+	if win.GetMonitorInfo(win.MonitorFromWindow(h, win.MONITOR_DEFAULTTONEAREST), &info) {
+		r := info.RcWork
+		return rect{r.Left, r.Top, r.Right, r.Bottom}
+	}
+	return rect{0, 0, win.GetSystemMetrics(win.SM_CXSCREEN), win.GetSystemMetrics(win.SM_CYSCREEN)}
+}
+
+func (w *window) render(h win.HWND) {
+	mu.Lock()
+	m := state
+	if m.visible {
+		state.restore = nil
+	}
+	mu.Unlock()
+	if w.fading != nil {
+		w.fading.release()
+		w.fading = nil
+	}
+	if !m.visible {
+		w.stopFade(h)
+		w.alpha = 0
+		if w.shown {
+			win.ShowWindow(h, win.SW_HIDE)
+		}
+		w.shown, w.hover, w.highlight = false, false, none
+		return
+	}
+	frame := windowRect(h)
+	if !w.positioned {
+		frame = rect{}
+	}
+	if p := m.restore; p != nil {
+		w.locked = p.locked
+		// Move the hidden 1px window first so Windows selects the saved
+		// monitor's DPI before we calculate the actual lyric size.
+		win.SetWindowPos(h, 0, p.centerX, p.top, 1, 1, win.SWP_NOZORDER|win.SWP_NOACTIVATE)
+		frame = p.anchor()
+		if win.MonitorFromWindow(h, win.MONITOR_DEFAULTTONULL) == 0 {
+			frame = rect{}
+		}
+	}
+	dpi := scale(win.GetDpiForWindow(h))
+	if dpi == 0 {
+		dpi = 96
+	}
+	if m.restore != nil || !w.shown || w.fontSize != m.fontSize || w.dpi != dpi {
+		frame = dpi.frame(m.fontSize, workArea(h), frame)
+	}
+	// Keep the toolbar in the source bitmap until the last fade-out frame.
+	s := drawSurface(frame, dpi.bar(frame.width(), w.locked), m, w.hover || w.alpha > 0, w.highlight)
+	if s == nil {
+		w.stopFade(h)
+		return
+	}
+	if !w.fadeStart.IsZero() {
+		w.fading = s
+		s.original = append([]pixel(nil), s.strip...)
+		w.tickFade(h, &frame)
+	} else {
+		ok := s.present(h, &frame)
+		s.release()
+		if !ok {
+			return
+		}
+	}
+	w.positioned, w.fontSize, w.dpi = true, m.fontSize, dpi
+	if !w.shown {
+		win.ShowWindow(h, win.SW_SHOWNOACTIVATE)
+		w.shown = true
+	}
+}
+
+const fadeTimer = 1
+
+func (w *window) setHover(h win.HWND, inside bool) {
+	if w.hover == inside {
+		return
+	}
+	w.hover = inside
+	w.fadeFrom, w.fadeTarget = w.alpha, 0
+	if inside {
+		w.fadeTarget = 255
+	}
+	if w.alpha == w.fadeTarget || win.SetTimer(h, fadeTimer, 16, 0) == 0 {
+		w.stopFade(h)
+		w.alpha = w.fadeTarget
+		return
+	}
+	w.fadeStart = time.Now()
+}
+
+func (w *window) stopFade(h win.HWND) {
+	if !w.fadeStart.IsZero() {
+		win.KillTimer(h, fadeTimer)
+		w.fadeStart = time.Time{}
+	}
+	if w.fading != nil {
+		w.fading.release()
+		w.fading = nil
+	}
+}
+
+func (w *window) tickFade(h win.HWND, frame *rect) {
+	if w.fading == nil {
+		return
+	}
+	w.alpha = fadeAlpha(w.fadeFrom, w.fadeTarget, time.Since(w.fadeStart))
+	fadeStrip(w.fading.strip, w.fading.original, w.alpha)
+	w.fading.present(h, frame)
+	if w.alpha == w.fadeTarget {
+		w.stopFade(h)
+	}
+}
+
+func (w *window) hit(h win.HWND) button {
+	var pt win.POINT
+	win.GetCursorPos(&pt)
+	win.ScreenToClient(h, &pt)
+	r := windowRect(h)
+	return w.dpi.bar(r.width(), w.locked).hit(pt.X, pt.Y)
+}
+
+func wndProc(h win.HWND, msg uint32, wParam, lParam uintptr) uintptr {
+	w := &overlay
 	switch msg {
+	case refresh:
+		w.render(h)
+	case win.WM_TIMER:
+		if wParam != fadeTimer {
+			return win.DefWindowProc(h, msg, wParam, lParam)
+		}
+		w.tickFade(h, nil)
+	case win.WM_EXITSIZEMOVE:
+		w.saveWindowState(h)
+	case win.WM_DPICHANGED, win.WM_DISPLAYCHANGE, win.WM_SETTINGCHANGE:
+		w.fontSize = 0
+		win.PostMessage(h, refresh, 0, 0)
+	case win.WM_ERASEBKGND:
+		return 1
 	case win.WM_PAINT:
+		// The layered surface persists until the next UpdateLayeredWindow.
 		var ps win.PAINTSTRUCT
-		hdc := win.BeginPaint(hwnd, &ps)
-		defer win.EndPaint(hwnd, &ps)
-
-		mu.Lock()
-		text := lyric
-		fs := fontsize
-		sc := strokeColor
-		hover := mouseHover
-		mu.Unlock()
-
-		drawLyricToHDC(hwnd, hdc, text, fs, sc, hover)
-		return 0
-
+		win.BeginPaint(h, &ps)
+		win.EndPaint(h, &ps)
 	case win.WM_MOUSEMOVE:
-		mu.Lock()
-		hover := mouseHover
-		mu.Unlock()
-
-		if !hover {
-			mu.Lock()
-			mouseHover = true
-			mu.Unlock()
-			var tme win.TRACKMOUSEEVENT
-			tme.CbSize = uint32(unsafe.Sizeof(tme))
-			tme.DwFlags = win.TME_LEAVE
-			tme.HwndTrack = hwnd
-			win.TrackMouseEvent(&tme)
-			redraw()
+		b := w.hit(h)
+		if !w.hover {
+			var track win.TRACKMOUSEEVENT
+			track.CbSize = uint32(unsafe.Sizeof(track))
+			track.DwFlags, track.HwndTrack = win.TME_LEAVE, h
+			win.TrackMouseEvent(&track)
 		}
-
-		var pt win.POINT
-		win.GetCursorPos(&pt)
-		win.ScreenToClient(hwnd, &pt)
-		var rect win.RECT
-		win.GetClientRect(hwnd, &rect)
-		closeBtnRect := win.RECT{
-			Left:   rect.Right - 36,
-			Top:    rect.Top + 6,
-			Right:  rect.Right - 12,
-			Bottom: rect.Top + 30,
+		if !w.hover || w.highlight != b {
+			w.setHover(h, true)
+			w.highlight = b
+			w.render(h)
 		}
-		if pt.X >= closeBtnRect.Left && pt.X <= closeBtnRect.Right && pt.Y >= closeBtnRect.Top && pt.Y <= closeBtnRect.Bottom {
-			win.SetCursor(hCursorHand)
-		} else {
-			win.SetCursor(hCursorArrow)
-		}
-		return 0
-
 	case win.WM_MOUSELEAVE:
-		mu.Lock()
-		mouseHover = false
-		mu.Unlock()
-		win.SetCursor(hCursorArrow)
-		redraw()
-		return 0
-
+		w.setHover(h, false)
+		w.highlight = none
+		w.render(h)
 	case win.WM_SETCURSOR:
-		if win.LOWORD(uint32(lParam)) == win.HTCLIENT {
+		if win.LOWORD(uint32(lParam)) == win.HTCLIENT && w.hit(h) != none {
+			win.SetCursor(w.hand)
+			return 1
+		}
+		return win.DefWindowProc(h, msg, wParam, lParam)
+	case win.WM_LBUTTONDOWN:
+		b := w.hit(h)
+		switch b {
+		case lockButton, unlockButton:
+			w.locked = b == lockButton
+			w.highlight = none
+		case centerButton:
+			frame := windowRect(h).centered(workArea(h))
+			win.SetWindowPos(h, 0, frame.left, frame.top, 0, 0, win.SWP_NOSIZE|win.SWP_NOZORDER|win.SWP_NOACTIVATE)
 			var pt win.POINT
 			win.GetCursorPos(&pt)
-			win.ScreenToClient(hwnd, &pt)
-			var rect win.RECT
-			win.GetClientRect(hwnd, &rect)
-			closeBtnRect := win.RECT{
-				Left:   rect.Right - 36,
-				Top:    rect.Top + 6,
-				Right:  rect.Right - 12,
-				Bottom: rect.Top + 30,
+			w.setHover(h, pt.X >= frame.left && pt.X < frame.right && pt.Y >= frame.top && pt.Y < frame.bottom)
+			w.highlight = w.hit(h)
+		case none:
+			if w.locked {
+				return 0
 			}
-			if pt.X >= closeBtnRect.Left && pt.X <= closeBtnRect.Right && pt.Y >= closeBtnRect.Top && pt.Y <= closeBtnRect.Bottom {
-				win.SetCursor(hCursorHand)
-				return 1
-			}
+			var pt win.POINT
+			win.GetCursorPos(&pt)
+			win.ReleaseCapture()
+			return win.SendMessage(h, win.WM_NCLBUTTONDOWN, win.HTCAPTION, uintptr(uint16(pt.X))|uintptr(uint16(pt.Y))<<16)
+		default:
+			press(b)
 		}
-		return win.DefWindowProc(hwnd, msg, wParam, lParam)
-
-	case win.WM_LBUTTONDOWN:
-		var pt win.POINT
-		win.GetCursorPos(&pt)
-		clientPt := pt
-		win.ScreenToClient(hwnd, &clientPt)
-		var rect win.RECT
-		win.GetClientRect(hwnd, &rect)
-		closeBtnRect := win.RECT{
-			Left:   rect.Right - 36,
-			Top:    rect.Top + 6,
-			Right:  rect.Right - 12,
-			Bottom: rect.Top + 30,
+		w.render(h)
+		if b != dimmer && b != darker && b != closeButton {
+			w.saveWindowState(h)
 		}
-		if clientPt.X >= closeBtnRect.Left && clientPt.X <= closeBtnRect.Right && clientPt.Y >= closeBtnRect.Top && clientPt.Y <= closeBtnRect.Bottom {
-			HideFloatLyric()
-			if closeCallbackFn != nil {
-				go closeCallbackFn()
-			}
-			return 0
-		}
-
-		win.ReleaseCapture()
-		return win.SendMessage(hwnd, win.WM_NCLBUTTONDOWN, win.HTCAPTION, 0)
-
+	case win.WM_CLOSE:
+		press(closeButton)
+		w.render(h)
 	case win.WM_DESTROY:
+		w.stopFade(h)
 		win.PostQuitMessage(0)
-		return 0
+	default:
+		return win.DefWindowProc(h, msg, wParam, lParam)
 	}
-	return win.DefWindowProc(hwnd, msg, wParam, lParam)
-}
-
-func drawLyricToHDC(hwnd win.HWND, hdc win.HDC, text string, fontsize int32, strokeColor color.RGBA, hover bool) {
-	var rect win.RECT
-	win.GetClientRect(hwnd, &rect)
-	width := int(rect.Right - rect.Left)
-	height := int(rect.Bottom - rect.Top)
-	if width <= 0 || height <= 0 {
-		return
-	}
-
-	memDC := win.CreateCompatibleDC(hdc)
-	defer win.DeleteDC(memDC)
-
-	var bmi win.BITMAPINFOHEADER
-	bmi.BiSize = uint32(unsafe.Sizeof(bmi))
-	bmi.BiWidth = int32(width)
-	bmi.BiHeight = int32(-height)
-	bmi.BiPlanes = 1
-	bmi.BiBitCount = 32
-	bmi.BiCompression = win.BI_RGB
-
-	var pBits unsafe.Pointer
-	hBitmap := win.CreateDIBSection(hdc, &bmi, win.DIB_RGB_COLORS, &pBits, 0, 0)
-	if hBitmap == 0 {
-		return
-	}
-	defer win.DeleteObject(win.HGDIOBJ(hBitmap))
-
-	oldBitmap := win.SelectObject(memDC, win.HGDIOBJ(hBitmap))
-	defer win.SelectObject(memDC, oldBitmap)
-
-	brushRet, _, _ := procCreateSolidBrush.Call(uintptr(0x000000))
-	brush := win.HBRUSH(brushRet)
-	procFillRect.Call(uintptr(memDC), uintptr(unsafe.Pointer(&rect)), uintptr(brush))
-	win.DeleteObject(win.HGDIOBJ(brush))
-
-	if hover {
-		closeBtnRect := win.RECT{
-			Left:   rect.Right - 36,
-			Top:    rect.Top + 6,
-			Right:  rect.Right - 12,
-			Bottom: rect.Top + 30,
-		}
-		btnBrush, _, _ := procCreateSolidBrush.Call(uintptr(0x3C4CE7)) // Red in BGR
-		hBtnBrush := win.HBRUSH(btnBrush)
-		procFillRect.Call(uintptr(memDC), uintptr(unsafe.Pointer(&closeBtnRect)), uintptr(hBtnBrush))
-		win.DeleteObject(win.HGDIOBJ(hBtnBrush))
-
-		var hFontVal int32 = -16
-		fontRet2, _, _ := procCreateFontW.Call(
-			uintptr(hFontVal),
-			0, 0, 0,
-			uintptr(win.FW_BOLD),
-			0, 0, 0,
-			uintptr(win.DEFAULT_CHARSET),
-			uintptr(win.OUT_DEFAULT_PRECIS),
-			uintptr(win.CLIP_DEFAULT_PRECIS),
-			uintptr(win.ANTIALIASED_QUALITY),
-			uintptr(win.DEFAULT_PITCH),
-			uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr("Arial"))),
-		)
-		hFont2 := win.HFONT(fontRet2)
-		if hFont2 != 0 {
-			oldFont2 := win.SelectObject(memDC, win.HGDIOBJ(hFont2))
-			win.SetBkMode(memDC, win.TRANSPARENT)
-			win.SetTextColor(memDC, win.RGB(255, 255, 255))
-			closeText, _ := syscall.UTF16FromString("×")
-			closeTextRect := closeBtnRect
-			closeTextRect.Left += 1
-			closeTextRect.Right += 1
-			procDrawTextW.Call(
-				uintptr(memDC),
-				uintptr(unsafe.Pointer(&closeText[0])),
-				uintptr(len(closeText)-1),
-				uintptr(unsafe.Pointer(&closeTextRect)),
-				uintptr(win.DT_CENTER|win.DT_VCENTER|win.DT_SINGLELINE),
-			)
-			win.SelectObject(memDC, oldFont2)
-			win.DeleteObject(win.HGDIOBJ(hFont2))
-		}
-	}
-
-	var fsVal int32 = -int32(fontsize)
-	fontRet, _, _ := procCreateFontW.Call(
-		uintptr(fsVal),
-		0, 0, 0,
-		uintptr(win.FW_BOLD),
-		0, 0, 0,
-		uintptr(win.DEFAULT_CHARSET),
-		uintptr(win.OUT_DEFAULT_PRECIS),
-		uintptr(win.CLIP_DEFAULT_PRECIS),
-		uintptr(win.ANTIALIASED_QUALITY),
-		uintptr(win.DEFAULT_PITCH),
-		uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr("Microsoft YaHei"))),
-	)
-	hFont := win.HFONT(fontRet)
-	if hFont != 0 {
-		oldFont := win.SelectObject(memDC, win.HGDIOBJ(hFont))
-		defer win.DeleteObject(win.HGDIOBJ(hFont))
-		defer win.SelectObject(memDC, oldFont)
-	}
-
-	win.SetBkMode(memDC, win.TRANSPARENT)
-
-	strokeCOLORREF := win.RGB(strokeColor.R, strokeColor.G, strokeColor.B)
-	win.SetTextColor(memDC, strokeCOLORREF)
-
-	utf16Text, err := syscall.UTF16FromString(text)
-	if err != nil || len(utf16Text) == 0 {
-		return
-	}
-	textLen := int32(len(utf16Text) - 1)
-
-	offsets := []struct{ dx, dy int }{
-		{-1, -1}, {0, -1}, {1, -1},
-		{-1, 0}, {1, 0},
-		{-1, 1}, {0, 1}, {1, 1},
-	}
-
-	flags := uintptr(win.DT_CENTER | win.DT_VCENTER | win.DT_SINGLELINE | win.DT_END_ELLIPSIS)
-
-	for _, off := range offsets {
-		rCopy := rect
-		rCopy.Left += int32(off.dx * 2)
-		rCopy.Right += int32(off.dx * 2)
-		rCopy.Top += int32(off.dy * 2)
-		rCopy.Bottom += int32(off.dy * 2)
-		procDrawTextW.Call(
-			uintptr(memDC),
-			uintptr(unsafe.Pointer(&utf16Text[0])),
-			uintptr(textLen),
-			uintptr(unsafe.Pointer(&rCopy)),
-			flags,
-		)
-	}
-
-	win.SetTextColor(memDC, win.RGB(255, 255, 255))
-	procDrawTextW.Call(
-		uintptr(memDC),
-		uintptr(unsafe.Pointer(&utf16Text[0])),
-		uintptr(textLen),
-		uintptr(unsafe.Pointer(&rect)),
-		flags,
-	)
-
-	updateLayeredWindowWithAlpha(hwnd, hdc, memDC, width, height)
-}
-
-func updateLayeredWindowWithAlpha(hwnd win.HWND, hdc win.HDC, memDC win.HDC, width, height int) {
-	mu.Lock()
-	op := opacity
-	mu.Unlock()
-
-	bgAlpha := byte(op * 255 / 100)
-
-	hBmpObj, _, _ := procGetCurrentObject.Call(uintptr(memDC), uintptr(OBJ_BITMAP))
-	var bm win.BITMAP
-	procGetObjectW.Call(hBmpObj, uintptr(unsafe.Sizeof(bm)), uintptr(unsafe.Pointer(&bm)))
-
-	if bm.BmBits == nil {
-		win.BitBlt(hdc, 0, 0, int32(width), int32(height), memDC, 0, 0, win.SRCCOPY)
-		return
-	}
-
-	pixels := (*[1 << 30]byte)(bm.BmBits)[: width*height*4 : width*height*4]
-
-	for i := 0; i < len(pixels); i += 4 {
-		b := pixels[i]
-		g := pixels[i+1]
-		r := pixels[i+2]
-
-		if r == 0 && g == 0 && b == 0 {
-			pixels[i] = 0
-			pixels[i+1] = 0
-			pixels[i+2] = 0
-			pixels[i+3] = bgAlpha
-		} else {
-			maxVal := r
-			if g > maxVal {
-				maxVal = g
-			}
-			if b > maxVal {
-				maxVal = b
-			}
-			alpha := maxVal
-
-			// 关键修复：必须进行预乘 Alpha 计算 (Color * Alpha / 255)
-			pixels[i] = byte(uint32(b) * uint32(alpha) / 255)
-			pixels[i+1] = byte(uint32(g) * uint32(alpha) / 255)
-			pixels[i+2] = byte(uint32(r) * uint32(alpha) / 255)
-			pixels[i+3] = alpha
-		}
-	}
-
-	var ptSrc win.POINT
-	psize := win.SIZE{CX: int32(width), CY: int32(height)}
-
-	var blend struct {
-		BlendOp             byte
-		BlendFlags          byte
-		SourceConstantAlpha byte
-		AlphaFormat         byte
-	}
-	blend.BlendOp = AC_SRC_OVER
-	blend.BlendFlags = 0
-	blend.SourceConstantAlpha = 255
-	blend.AlphaFormat = 0x01
-
-	procUpdateLayeredWindow.Call(
-		uintptr(hwnd),
-		0,
-		0,
-		uintptr(unsafe.Pointer(&psize)),
-		uintptr(memDC),
-		uintptr(unsafe.Pointer(&ptSrc)),
-		0,
-		uintptr(unsafe.Pointer(&blend)),
-		uintptr(2), // ULW_ALPHA
-	)
+	return 0
 }
 
 func main() {}
