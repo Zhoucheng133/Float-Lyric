@@ -34,8 +34,8 @@ func (r rect) centered(work rect) rect {
 }
 
 func (dpi scale) frame(size int32, work, previous rect) rect {
-	w := min(work.width(), dpi.px(max(toolbarWidth+8, 20*size+48)))
-	h := min(work.height(), dpi.px(2*size+60))
+	w := min(work.width(), dpi.px(max(toolbarWidth+8, 25*size+48)))
+	h := min(work.height(), dpi.px(2*size+70))
 	cx, top := work.left+work.width()/2, work.bottom-dpi.px(40)-h
 	if previous.width() > 0 {
 		cx, top = previous.left+previous.width()/2, previous.top

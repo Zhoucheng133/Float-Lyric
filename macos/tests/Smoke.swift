@@ -46,7 +46,7 @@ struct Smoke {
         }
 
         let initial = panel.frame
-        precondition(initial.size == NSSize(width: 648, height: 120))
+        precondition(initial.size == NSSize(width: 798, height: 130))
         mouse(.mouseMoved, -200)
         flush(0.22)
         let hidden = snapshot("hidden")
@@ -133,15 +133,15 @@ struct Smoke {
         precondition(first.tiffRepresentation != long.tiffRepresentation)
         mouse(.leftMouseDown, 100)
         precondition(changed?.0 == 31 && changed?.1 == 50)
-        precondition(panel.frame.midX == initial.midX && panel.frame.maxY == initial.maxY)
-        precondition(panel.frame.size == NSSize(width: 668, height: 122))
+        precondition(abs(panel.frame.midX - initial.midX) <= 0.5 && panel.frame.maxY == initial.maxY)
+        precondition(panel.frame.size == NSSize(width: 823, height: 132))
         mouse(.leftMouseDown, 136)
         precondition(changed?.1 == 45)
         UpdateFontSize(500)
         UpdateOpacity(0)
         UpdateLyric("大字号 120")
         flush()
-        precondition(panel.frame.height == 300)
+        precondition(panel.frame.height == 310)
         _ = snapshot("large")
         UpdateLyric("")
         flush()

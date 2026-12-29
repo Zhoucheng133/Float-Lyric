@@ -20,8 +20,8 @@ private struct Settings {
 
     func frame(in work: NSRect, anchor: NSPoint?) -> NSRect {
         let size = CGFloat(fontSize)
-        let width = min(work.width, max(Button.barWidth + 8, 20 * size + 48))
-        let height = min(work.height, 2 * size + 60)
+        let width = min(work.width, max(Button.barWidth + 8, 25 * size + 48))
+        let height = min(work.height, 2 * size + 70)
         // Anchor the toolbar so repeated clicks stay on the same control.
         let x = (anchor?.x ?? work.midX) - width / 2
         let y = anchor.map { $0.y - height } ?? work.minY + 40

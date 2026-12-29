@@ -13,8 +13,8 @@ The inward arrows center the overlay horizontally in the current work area.
 Locking disables dragging and hides all controls except the unlock button on
 hover. The host saves the lock and position between launches.
 
-The overlay uses logical units. Width is `max(352, 20 × fontSize + 48)` and height
-is `2 × fontSize + 60`, including 56 units for the toolbar. Resizing keeps the
+The overlay uses logical units. Width is `max(352, 25 × fontSize + 48)` and height
+is `2 × fontSize + 70`, including 56 units for the toolbar. Resizing keeps the
 top center fixed where possible and fits the window to the current work area.
 Changing the text alone leaves the frame unchanged.
 

@@ -69,23 +69,23 @@ func TestFrame(t *testing.T) {
 	work := rect{-1920, 0, 0, 1080}
 	dpi := scale(96)
 	frame := dpi.frame(30, work, rect{})
-	if frame != (rect{-1284, 920, -636, 1040}) {
+	if frame != (rect{-1359, 910, -561, 1040}) {
 		t.Fatal(frame)
 	}
 	// A drag to a secondary monitor must survive subsequent resizes.
-	dragged := rect{-1500, 350, -852, 470}
+	dragged := rect{-1575, 350, -777, 480}
 	next := dpi.frame(31, work, dragged)
-	if next != (rect{-1510, 350, -842, 472}) {
+	if next != (rect{-1587, 350, -764, 482}) {
 		t.Fatal(next)
 	}
-	if got := dragged.centered(work); got != (rect{-1284, 350, -636, 470}) {
+	if got := dragged.centered(work); got != (rect{-1359, 350, -561, 480}) {
 		t.Fatal(got)
 	}
-	if got := dpi.frame(120, work, rect{-400, -80, 248, 40}); got != (rect{-1920, 0, 0, 300}) {
+	if got := dpi.frame(120, work, rect{-400, -80, 248, 40}); got != (rect{-1920, 0, 0, 310}) {
 		t.Fatal(got)
 	}
 	large := scale(144).frame(30, work, rect{})
-	if large.width() != 972 || large.height() != 180 {
+	if large.width() != 1197 || large.height() != 195 {
 		t.Fatal(large)
 	}
 }
